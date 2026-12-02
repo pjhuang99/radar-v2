@@ -118,6 +118,82 @@ function getDb(): ReturnType<typeof getFirestore> | null {
   return null;
 }
 
+// ── 选题池 · Turso ────────────────────────────────────────────────────────
+// 与中概股雷达同库不同表（topic_cards / topic_meta），这里只读。
+// 直接走 Turso 的 HTTP pipeline，不引 @libsql/client：Vercel 函数里少一个依赖。
+// 注意：api/_lib/shared-routes.ts 里有一份同样的实现（本地 dev 用），改这里要同步。
+
+type TursoArg =
+  | { type: "text"; value: string }
+  | { type: "integer"; value: string };
+
+async function tursoQuery(sql: string, args: TursoArg[] = []): Promise<Record<string, any>[]> {
+  const url = process.env.TURSO_DATABASE_URL;
+  const token = process.env.TURSO_AUTH_TOKEN;
+  if (!url || !token) throw new Error("TURSO_NOT_CONFIGURED");
+
+  const endpoint = url.replace(/^libsql:\/\//, "https://").replace(/\/$/, "") + "/v2/pipeline";
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql, args } }] }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`Turso HTTP ${res.status}: ${detail.slice(0, 200)}`);
+  }
+  const data: any = await res.json();
+  const first = data?.results?.[0];
+  if (!first || first.type !== "ok") {
+    throw new Error(first?.error?.message || "Turso 查询失败");
+  }
+  const cols: string[] = (first.response.result.cols || []).map((c: any) => c.name);
+  return (first.response.result.rows || []).map((row: any[]) => {
+    const out: Record<string, any> = {};
+    row.forEach((cell: any, i: number) => {
+      out[cols[i]] = cell?.type === "null" ? null : cell?.value;
+    });
+    return out;
+  });
+}
+
+// 列表不查 content：一张卡最多 4000 字，20 条会把响应撑大；正文只在 ?id= 详情里取
+const TOPIC_LIST_COLUMNS =
+  "id, title, event, angle, must_verify, keywords, source_title, source_url, source_name, platform, heat, issue_type, score, space, status, created_at, content_len, content_ok";
+
+function topicRowToItem(r: Record<string, any>, withContent = false) {
+  let mustVerify: string[] = [];
+  try {
+    mustVerify = JSON.parse(String(r.must_verify || "[]"));
+  } catch { /* 保持空数组 */ }
+  const item: Record<string, any> = {
+    id: r.id,
+    title: r.title,
+    event: r.event || "",
+    angle: r.angle || "",
+    mustVerify,
+    keywords: r.keywords || "",
+    sourceTitle: r.source_title || "",
+    sourceUrl: r.source_url || "",
+    // 空串 = 没有可用的媒体正文页（百度跳转等已在写库时清空），前端据此隐藏「原文」。
+    hasSource: Boolean(r.source_url),
+    sourceName: r.source_name || "",
+    platform: r.platform || "",
+    heat: r.heat || "",
+    issueType: r.issue_type || "",
+    score: Number(r.score || 0),
+    space: Number(r.space || 0),
+    status: r.status || "new",
+    createdAt: r.created_at || "",
+    // 正文：列表只给长度和有无，避免响应变大；详情（?id=）才带 content
+    contentLen: Number(r.content_len || 0),
+    hasContent: Number(r.content_ok || 0) === 1 && (withContent ? Boolean(String(r.content || "").trim()) : true),
+  };
+  if (withContent) item.content = r.content || "";
+  return item;
+}
+
 // ── Express app ───────────────────────────────────────────────────────────
 
 const app = express();
@@ -304,6 +380,82 @@ app.get("/api/finance-live", async (_req, res) => {
     const d = await r.json();
     res.json({ data: (d.data?.items || []).map((it: any) => ({ title: (it.content_text?.substring(0, 100) || "") + (it.content_text?.length > 100 ? "..." : ""), fullContent: it.content_text, url: it.uri || "https://wallstreetcn.com/live/global", _sourceName: "华尔街见闻-快讯", createdAt: it.display_time * 1000 })) });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// Topic Pool (Turso)
+// GET /api/topics?hours=72&limit=20&before=<ISO>  —— 近 3 天、按时间倒序、游标分页
+// 前端不写库，所以这里只有 GET；要加「标记已用」时补一个 PATCH 即可。
+app.get("/api/topics", async (req, res) => {
+  try {
+    // 详情：?id=<卡片 id>，带正文；列表不返回正文
+    const detailId = String(req.query.id || "");
+    if (detailId) {
+      const rows = await tursoQuery("SELECT * FROM topic_cards WHERE id = ? LIMIT 1", [
+        { type: "text", value: detailId },
+      ]);
+      if (!rows[0]) return res.status(404).json({ ok: false, error: "选题不存在" });
+      const item = topicRowToItem(rows[0], true);
+      // 生产端落库后 content 列一定存在；老库没有这一列时前端才需要现抓兜底
+      item.contentSupported = Object.prototype.hasOwnProperty.call(rows[0], "content");
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ ok: true, item });
+    }
+
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? "20"), 10) || 20, 1), 50);
+    const hours = Math.min(Math.max(parseFloat(String(req.query.hours ?? "72")) || 72, 1), 24 * 30);
+    const before = String(req.query.before || "");
+    const since = new Date(Date.now() - hours * 3600_000).toISOString();
+
+    let sql = `SELECT ${TOPIC_LIST_COLUMNS} FROM topic_cards WHERE status = 'new' AND created_at >= ?`;
+    const args: TursoArg[] = [{ type: "text", value: since }];
+    if (before) {
+      sql += " AND created_at < ?";
+      args.push({ type: "text", value: before });
+    }
+    sql += " ORDER BY created_at DESC LIMIT ?";
+    args.push({ type: "integer", value: String(limit) });
+
+    const rows = await tursoQuery(sql, args);
+
+    // 总数只在第一页算，用于「已显示 20 / 共 38」
+    let total = rows.length;
+    if (!before) {
+      try {
+        const cnt = await tursoQuery(
+          "SELECT count(*) AS n FROM topic_cards WHERE status = 'new' AND created_at >= ?",
+          [{ type: "text", value: since }],
+        );
+        total = Number(cnt[0]?.n || 0);
+      } catch { /* 计数失败不影响列表 */ }
+    }
+
+    let heartbeat: Record<string, unknown> | null = null;
+    try {
+      const hb = await tursoQuery("SELECT value FROM topic_meta WHERE key = 'heartbeat'");
+      if (hb[0]?.value) heartbeat = JSON.parse(String(hb[0].value));
+    } catch { /* 心跳表可能还不存在 */ }
+
+    // 选题池要能点刷新看到新卡，不吃 CDN 缓存
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      heartbeat,
+      total,
+      hasMore: rows.length === limit,
+      items: rows.map((r) => topicRowToItem(r)),
+    });
+  } catch (e: any) {
+    const msg = String(e?.message || e);
+    if (msg === "TURSO_NOT_CONFIGURED") {
+      return res.status(500).json({ ok: false, error: "TURSO_DATABASE_URL / TURSO_AUTH_TOKEN 未配置" });
+    }
+    // 表还没建过是正常状态（引擎还没跑过），不要当成 500
+    if (/no such table/i.test(msg)) {
+      return res.json({ ok: true, generatedAt: new Date().toISOString(), heartbeat: null, total: 0, hasMore: false, items: [] });
+    }
+    return res.status(500).json({ ok: false, error: msg });
+  }
 });
 
 // Topic Search

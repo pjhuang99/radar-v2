@@ -2,7 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from "motion/react";
 import { Rss, Plus, Trash2, RefreshCw, ExternalLink, Volume2, SquarePen, ShieldCheck } from "lucide-react";
 import TopicSearchPanel from './components/TopicSearchPanel';
+import TopicPoolPanel from './components/TopicPoolPanel';
+import TopicDetail from './components/TopicDetail';
 import FactCheckPanel from './components/FactCheckPanel';
+import type { TopicCard } from './lib/topics';
 import {
   parseFactCheckReport,
   buildFactCheckQueries,
@@ -32,13 +35,6 @@ const shortenAngle = (raw: string): string => {
   const firstSentence = clean.split(/[。！？!?；;\n]/)[0]?.trim() ?? '';
   return firstSentence.length >= 8 ? firstSentence : clean;
 };
-
-interface Topic {
-  title: string;
-  angles: string[];
-  url: string;
-  sourceName: string;
-}
 
 interface RawItem {
   title: string;
@@ -221,7 +217,6 @@ export default function App() {
   });
   const [statusBar, setStatusBar] = useState<string>('就绪');
   const [rawItems, setRawItems] = useState<RawItem[]>([]);
-  const [topicData, setTopicData] = useState<Topic[]>([]);
   const [statTotal, setStatTotal] = useState<string>('');
   const [clock, setClock] = useState<string>('');
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -317,15 +312,13 @@ export default function App() {
   const [freeSharedFacts, setFreeSharedFacts] = useState<string[]>([]);
   const [freeDiffFacts, setFreeDiffFacts] = useState<string[]>([]);
 
-  // Dialog State
-  const [showWriteDialog, setShowWriteDialog] = useState(false);
-  const [currentIdx, setCurrentIdx] = useState<number | null>(null);
-  const [selectedAngles, setSelectedAngles] = useState<number[]>([]);
-  const [customAngleToggle, setCustomAngleToggle] = useState(false);
-  const [customAngleInput, setCustomAngleInput] = useState('');
-  const [diagStyle, setDiagStyle] = useState('fact_first');
-  const [diagPersona, setDiagPersona] = useState('cause_effect');
-  const [diagWordcount, setDiagWordcount] = useState(1000);
+  // 写稿入口：选题池「写这篇」带进来的卡片（只用来回填角度，避免分析时被清空）
+  const [pullCard, setPullCard] = useState<TopicCard | null>(null);
+  // 无原文卡片走选题检索：keywords 预填 + nonce 让面板重挂载
+  const [searchSeed, setSearchSeed] = useState<{ topic: string; nonce: number }>({ topic: '', nonce: 0 });
+  // 右栏状态：null = 写稿区；有值 = 看正文
+  const [activeCard, setActiveCard] = useState<TopicCard | null>(null);
+  const [feedTab, setFeedTab] = useState<'pool' | 'materials'>('pool');
 
   // Draft State
   const [showDraft, setShowDraft] = useState(false);
@@ -367,7 +360,6 @@ export default function App() {
   const [isFetchingRss, setIsFetchingRss] = useState(false);
   const [isFetchingFinance, setIsFetchingFinance] = useState(false);
   const [isDiscovering, setIsDiscovering] = useState(false);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [activeTab, setActiveTab] = useState<'hotlist' | 'rss' | 'discovery'>('hotlist');
   const [writeMode, setWriteMode] = useState<'direct' | 'search'>('direct');
   const [discoveryItems, setDiscoveryItems] = useState<RawItem[]>([]);
@@ -988,79 +980,6 @@ const validPin = process.env.ADMIN_PIN || 'radar_admin_2026';
       setTimeout(() => setStatusBar('就绪'), 2000);
     } catch (e: any) {
       setStatusBar(`抓取失败: ${e.message}`);
-    }
-  };
-
-  const startAnalysis = async () => {
-    let sourceItems: RawItem[] = [];
-    if (activeTab === 'hotlist') sourceItems = rawItems;
-    else if (activeTab === 'rss') sourceItems = rssItems.map(it => ({ title: it.title, url: it.link, _sourceName: it._sourceName }));
-    else if (activeTab === 'discovery') sourceItems = discoveryItems;
-
-    if (sourceItems.length === 0) return alert('当前列表为空，请先执行抓取');
-
-    setIsAnalyzing(true);
-    setStatusBar('正在进行 AI 深度选题筛选...');
-    try {
-      // 减少处理条数到 50 条以提升速度
-      const titles = sourceItems.slice(0, 50).map((it, i) => `${i + 1}. [${it._sourceName}] ${it.title}`).join('\n');
-      const prompt = `你是一个资深媒体编辑，请从以下标题列表中筛选出 8-10 个最适合深度评论或分析的选题。
-筛选原则：关注负面消息，以及有强烈冲突，容易引发大众讨论的话题。请注意信息源的多样性，尽量平衡各平台内容，减少"今日头条"的入选比例。
-输出必须为严格的 JSON 格式。
-
-每个选题给出 2-3 个写作视角。视角格式的硬性要求（违反即视为失败）：
-- 每条视角必须是**一句话**，**不超过 30 个字**，直接给出观点或切入角度。
-- **严禁**任何标题、序号、前缀或标签（如"视角一："、"角度2、"、"【核心矛盾】"），严禁换行、分段或补充解释。
-- 不要复述标题，要给出立场鲜明的判断，各条角度互不重复。
-
-待分析列表：
-${titles}
-
-输出格式：
-{
-  "selected": [
-    {
-      "index": 原始序号,
-      "angles": ["短句视角一，不带序号", "短句视角二，不带序号"]
-    }
-  ]
-}`;
-
-      // JSON mode (response_format: json_object) via the unified DeepSeek proxy
-      const text = await callAI(prompt, {
-        maxTokens: 2000,
-        responseSchema: true,
-        temperature: 0.3 
-      });
-      
-      let analysis;
-      try {
-        // 清理可能包含的 <think> 标签及其内容 (适配 Deepseek 等模型)
-        let processedText = text.replace(/<think>[\s\S]*?<\/think>/gi, '');
-        // 清理 Markdown 标记
-        const cleanedText = processedText.replace(/```json\n?|```/g, '').trim();
-        const firstBrace = cleanedText.indexOf('{');
-        const lastBrace = cleanedText.lastIndexOf('}');
-        analysis = JSON.parse(cleanedText.substring(firstBrace, lastBrace + 1));
-      } catch (e) {
-        console.error("Parse Error:", text);
-        throw new Error('AI 返回格式解析失败，请重试');
-      }
-      
-      const selectedTopics: Topic[] = analysis.selected.map((s: any) => {
-        const item = sourceItems[s.index - 1];
-        if (!item) return null;
-        return { title: item.title, angles: (s.angles || []).map(shortenAngle).filter(Boolean), url: item.url, sourceName: item._sourceName };
-      }).filter((t): t is Topic => t !== null);
-
-      setTopicData(selectedTopics);
-      setStatusBar('选题筛选完成');
-      logAdminBehavior('AI选题分析', `${sourceItems.length}个资讯源比对`, `筛选出品质选题 ${selectedTopics.length} 个`, 0, 0, '', 'system_cron_bot');
-      setTimeout(() => setStatusBar('就绪'), 2000);
-    } catch (e: any) {
-      setStatusBar(`筛选失败: ${e.message}`);
-    } finally {
-      setIsAnalyzing(false);
     }
   };
 
@@ -1685,15 +1604,8 @@ ${research}
     return acc;
   }, {});
 
-  const openWriteDialog = (idx: number) => {
-    setCurrentIdx(idx);
-    setSelectedAngles([]);
-    setCustomAngleToggle(false);
-    setCustomAngleInput('');
-    setShowWriteDialog(true);
-  };
-
   const fillFreeWrite = (item: RawItem) => {
+    setPullCard(null);
     setFreeTitle(item.title);
     setFreeUrls([item.url]);
     setFreeStep(1);
@@ -1703,6 +1615,52 @@ ${research}
     setFreeAngle('');
     setStatusBar(`已填充选题: ${item.title}`);
     document.getElementById('freeWriteSection')?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  /**
+   * 选题池「写这篇」：
+   * - 有原文：进原料直达，标题/链接直接填好，角度等分析完再回填（handleFreeAnalysis 里处理）。
+   * - 没原文：切到选题检索，用 keywords 预填搜索框，让编辑自己补信源。
+   */
+  const fillFromTopicCard = (card: TopicCard) => {
+    if (card.hasSource) {
+      setPullCard(card);
+      setWriteMode('direct');
+      setFreeTitle(card.title);
+      setFreeUrls([card.sourceUrl]);
+      setFreeStep(1);
+      setFreeSharedFacts([]);
+      setFreeDiffFacts([]);
+      setFreeRecommendedAngles([]);
+      setFreeAngle('');
+      setFreePastedContent('');
+      setFreePastedContent2('');
+      setStatusBar('已带入选题，点「下一步」提取事实');
+      setTimeout(() => {
+        document.getElementById('freeWriteSection')?.scrollIntoView({ behavior: 'smooth' });
+      }, 50);
+      return;
+    }
+
+    setPullCard(null);
+    setWriteMode('search');
+    setSearchSeed({ topic: card.keywords || card.title, nonce: Date.now() });
+    setStatusBar('这张卡没有原文，已按关键词填入选题检索');
+    setTimeout(() => {
+      document.getElementById('writePanel')?.scrollIntoView({ behavior: 'smooth' });
+    }, 50);
+  };
+
+  /** 点卡片：有原文的进正文详情；没有原文的直接去选题检索补信源 */
+  const openTopicDetail = (card: TopicCard) => {
+    if (!card.hasSource) {
+      fillFromTopicCard(card);
+      return;
+    }
+    setActiveCard(card);
+    setTimeout(() => {
+      document.getElementById('workCol')?.scrollTo({ top: 0 });
+    }, 0);
   };
 
   const toggleFreeAngle = (angle: string) => {
@@ -1820,6 +1778,8 @@ ${combinedContent}
       setFreeSharedFacts(sharedFacts);
       setFreeDiffFacts(diffFacts);
       setFreeRecommendedAngles(angles);
+      // 从选题卡进来时，把卡片给的建议角度回填到角度输入框（编辑仍可改）
+      setFreeAngle(pullCard?.angle || '');
       setFreeStep(2);
       setStatusBar('多源分析完成，请选择视角并开始创作');
       setTimeout(() => {
@@ -1863,20 +1823,9 @@ ${combinedContent}
     executeWorkflow(freeTitle, freeAngle, freeStyle, freePersona, freeWordcount, firstUrl, '', combinedFacts, refs);
   };
 
-  const submitFromDialog = () => {
-    if (selectedAngles.length === 0 && !customAngleToggle) return alert('请至少选择一个视角');
-    const topic = topicData[currentIdx!];
-    const angles = selectedAngles.map(i => topic.angles[i]);
-    if (customAngleToggle && customAngleInput) angles.push(customAngleInput);
-    
-    setShowWriteDialog(false);
-
-    executeWorkflow(topic.title, angles.join(' | '), diagStyle, diagPersona, diagWordcount, topic.url, topic.sourceName);
-  };
-
   return (
     <div className="min-h-screen">
-      {!showDraft && !showFactCheckPanel && (
+      {!showDraft && !showFactCheckPanel && !activeCard && (
         <div className="floating-status-wrap">
           <div className={`status-bar ${statusBar !== '就绪' ? 'busy' : ''}`}>
             {statusBar !== '就绪' ? (
@@ -1930,669 +1879,503 @@ ${combinedContent}
         </div>
       </div>
 
-      <div className="toolbar">
-        <div className="flex items-center gap-2 md:gap-4 flex-wrap w-full md:w-auto">
-          <span className="text-[0.6rem] text-muted uppercase font-bold flex-shrink-0">AI 引擎</span>
-          <span className="text-[0.7rem] font-mono text-muted">{AI_MODEL_LABEL} · 服务端统一配置</span>
-        </div>
-
-        <div className="hidden md:flex flex-1" />
-
-      </div>
-
       <div className="layout">
-        <div className="side-col">
-          <div className="flex gap-1 mb-4 border-b border-border">
-            {[
-              { id: 'hotlist', name: '实时热榜' },
-              { id: 'rss', name: 'RSS订阅' },
-              { id: 'discovery', name: '精选资讯' }
-            ].map(tab => (
-              <button 
-                key={tab.id}
-                className={`px-3 py-2 text-[0.7rem] font-bold transition-all ${activeTab === tab.id ? 'border-b-2 border-ink text-ink' : 'text-muted hover:text-ink'}`}
-                onClick={() => setActiveTab(tab.id as any)}
-              >
-                {tab.name}
-              </button>
-            ))}
-          </div>
-
-          <div className="side-title text-[0.7rem] tracking-[1px] uppercase border-b border-border pb-[5px] mb-[10px] flex justify-between items-center">
-            <span>
-              {activeTab === 'hotlist' && '全网实时榜单'}
-              {activeTab === 'rss' && 'RSS 订阅内容'}
-              {activeTab === 'discovery' && '深度精选资讯'}
-            </span>
-            <button 
-              className="text-muted hover:text-ink transition-colors p-1"
-              onClick={() => {
-                if (activeTab === 'hotlist') fetchHotlist();
-                else if (activeTab === 'rss') fetchRssItems();
-                else if (activeTab === 'discovery') fetchGoogleNews();
-              }}
-              disabled={isFetchingRss || isDiscovering}
+        <aside className="feed-col">
+          <div className="feed-tabs">
+            <button
+              className={feedTab === 'pool' ? 'on' : ''}
+              onClick={() => setFeedTab('pool')}
             >
-              <RefreshCw size={14} className={(isFetchingRss || isDiscovering) ? 'animate-spin' : ''} />
+              选题池
+            </button>
+            <button
+              className={feedTab === 'materials' ? 'on' : ''}
+              onClick={() => setFeedTab('materials')}
+            >
+              素材流
             </button>
           </div>
 
-          <div className="raw-list">
-            {activeTab === 'hotlist' && (
-              rawItems.length === 0 ? (
-                <div className="text-[0.7rem] text-muted italic py-8 text-center">点击刷新抓取热榜</div>
-              ) : (
-                Object.entries(groupedRawItems).map(([name, list]: [string, any]) => (
-                  <div key={name}>
-                    <div className="raw-platform-header">{name}</div>
-                    {list.slice(0, name === '今日头条' ? 20 : 10).map((it: RawItem, i: number) => (
-                      <div className="raw-item" key={i}>
-                        <span className="raw-rank">{i + 1}</span>
-                        <a href={it.url} target="_blank" rel="noreferrer" className="raw-title">{it.title}</a>
-                        <button className="raw-write-btn" onClick={() => fillFreeWrite(it)}>
-                          <SquarePen size={14} className="md:hidden" />
-                          <span className="hidden md:inline">写这篇</span>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ))
-              )
-            )}
-
-            {activeTab === 'rss' && (
-              rssItems.length === 0 ? (
-                <div className="text-[0.7rem] text-muted italic py-8 text-center">点击刷新同步 RSS</div>
-              ) : (
-                rssItems.slice(0, 30).map((item, i) => (
-                  <div className="raw-item" key={i}>
-                    <div className="flex flex-col gap-1 w-full">
-                      <div className="flex justify-between items-start gap-2">
-                        <span className="text-[0.6rem] bg-cream px-1 border border-border text-muted whitespace-nowrap">{item._sourceName}</span>
-                        <span className="text-[0.55rem] text-muted font-mono">{item.pubDate ? new Date(item.pubDate).toLocaleDateString() : ''}</span>
-                      </div>
-                      <a href={item.link} target="_blank" rel="noreferrer" className="raw-title">{item.title}</a>
-                      <div className="flex justify-end">
-                        <button className="raw-write-btn" onClick={() => fillFreeWrite({ title: item.title, url: item.link, _sourceName: item._sourceName })}>
-                          <SquarePen size={14} className="md:hidden" />
-                          <span className="hidden md:inline">写这篇</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )
-            )}
-
-            {activeTab === 'discovery' && (
-              discoveryItems.length === 0 ? (
-                <div className="text-[0.7rem] text-muted italic py-8 text-center">点击刷新获取精选资讯</div>
-              ) : (
-                discoveryItems.map((item, i) => (
-                  <div className="raw-item" key={i}>
-                    <div className="flex flex-col gap-1 w-full">
-                      <div className="flex justify-between items-center gap-2">
-                        <span className="text-[0.6rem] bg-blue-50/40 text-blue-400/90 px-1.5 py-0.5 rounded border border-blue-100/30 font-medium uppercase tracking-wider">{item._sourceName}</span>
-                        {item.pubDate && (
-                          <span className="text-[0.55rem] text-muted font-mono">
-                            {formatDate(item.pubDate)}
-                          </span>
-                        )}
-                      </div>
-                      <a href={item.url} target="_blank" rel="noreferrer" className="raw-title">{item.title}</a>
-                      <div className="flex justify-end">
-                        <button className="raw-write-btn" onClick={() => fillFreeWrite(item)}>
-                          <SquarePen size={14} className="md:hidden" />
-                          <span className="hidden md:inline">写这篇</span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )
-            )}
-          </div>
-        </div>
-
-        <div className="main-col">
-          <div className="flex justify-between items-center mb-4">
-            {/* Mode Switch */}
-            <div className="flex border border-border rounded-sm overflow-hidden">
-              <button
-                className={`px-4 py-1.5 text-[0.65rem] font-bold uppercase tracking-wider transition-all ${
-                  writeMode === 'direct'
-                    ? 'bg-ink text-paper'
-                    : 'bg-transparent text-muted hover:text-ink'
-                }`}
-                onClick={() => setWriteMode('direct')}
-              >
-                📝 原料直达
-              </button>
-              <button
-                className={`px-4 py-1.5 text-[0.65rem] font-bold uppercase tracking-wider transition-all ${
-                  writeMode === 'search'
-                    ? 'bg-ink text-paper'
-                    : 'bg-transparent text-muted hover:text-ink'
-                }`}
-                onClick={() => setWriteMode('search')}
-              >
-                🔍 选题检索
-              </button>
-            </div>
+          <div className={`feed-pane${feedTab === 'pool' ? '' : ' is-hidden'}`}>
+            <TopicPoolPanel onOpen={openTopicDetail} onWrite={fillFromTopicCard} />
           </div>
 
-          {writeMode === 'search' ? (
-            <div className="free-write-section !border-t-0 !pt-0 !pb-10 !bg-transparent">
-              <TopicSearchPanel
-                onImport={async (facts, refs, title) => {
-                  // Build labeled source contents from selected article summaries
-                  const sourceContents = refs.map((r, i) => ({
-                    id: `链接${i+1}`,
-                    content: `标题: ${r.title}\n来源: ${r.source}\n摘要: ${facts[i] || ''}`,
-                  }));
-
-                  // Pre-fill form state (needed before analysis for UX)
-                  setFreeTitle(title);
-                  const urls = refs.map(r => r.url).filter(u => u && u.startsWith('http'));
-                  setFreeUrls(urls.length > 0 ? urls : ['', '']);
-                  setFreePastedContent('');
-                  setFreePastedContent2('');
-                  setFreeStyle('fact_first');
-                  setFreePersona('cause_effect');
-                  setFreeWordcount(1000);
-
-                  // Switch to direct mode so user sees the progress
-                  setWriteMode('direct');
-                  setIsAnalyzingFree(true);
-                  setStatusBar('正在对选中文章进行多源事实提取与视角分析...');
-
-                  try {
-                    const { sharedFacts, diffFacts, angles } = await runMultiSourceAnalysis(sourceContents);
-
-                    setFreeSharedFacts(sharedFacts);
-                    setFreeDiffFacts(diffFacts);
-                    setFreeRecommendedAngles(angles);
-                    setFreeAngle('');
-                    setFreeStep(2);
-                    setStatusBar(`分析完成：${sharedFacts.length}条事实 · ${angles.length}个视角 · 请选择立场后开始创作`);
-                    setTimeout(() => {
-                      document.getElementById('freeWriteSection')?.scrollIntoView({ behavior: 'smooth' });
-                    }, 200);
-                  } catch (e: any) {
-                    console.error('Topic search analysis failed:', e);
-                    setStatusBar(`分析失败: ${e.message}`);
-                    // Fallback: still go to step 2 with raw summaries as facts
-                    setFreeSharedFacts(facts);
-                    setFreeDiffFacts([]);
-                    setFreeRecommendedAngles([]);
-                    setFreeAngle('');
-                    setFreeStep(2);
-                    setTimeout(() => {
-                      document.getElementById('freeWriteSection')?.scrollIntoView({ behavior: 'smooth' });
-                    }, 200);
-                  } finally {
-                    setIsAnalyzingFree(false);
-                  }
-                }}
-              />
-            </div>
-          ) : (
-          <div id="freeWriteSection" className="free-write-section !border-t-0 !pt-0 !pb-10 !bg-transparent">
-            <div className="flex justify-between items-center mb-4">
-              {freeStep === 2 && (
-                <button 
-                  className="text-[0.65rem] text-muted hover:text-ink underline uppercase font-mono"
-                  onClick={() => setFreeStep(1)}
-                >
-                  重置选题 / 返回上一步
-                </button>
-              )}
-            </div>
-
-            {freeStep === 1 ? (
-              <div className="free-write-grid !gap-x-12">
-                {/* Left Column: Title & Links */}
-                <div className="flex flex-col gap-6">
-                  <div>
-                    <label className="field-label">选题标题 / 核心事件</label>
-                    <input 
-                      className="write-num" 
-                      value={freeTitle}
-                      onChange={(e) => setFreeTitle(e.target.value)}
-                      placeholder="在此输入你想探讨的话题..."
-                    />
-                  </div>
-                  <div className="flex flex-col gap-3">
-                    <div className="flex justify-between items-end">
-                      <label className="field-label">参考链接 ({freeUrls.length})</label>
-                      {freeUrls.length < 6 && (
-                        <button 
-                          onClick={() => setFreeUrls([...freeUrls, ''])}
-                          className="text-[0.6rem] bg-ink text-white px-2 py-0.5 font-bold hover:bg-accent transition-colors"
-                        >
-                          + 添加链接
-                        </button>
-                      )}
-                    </div>
-                    {freeUrls.map((url, i) => (
-                      <div key={i} className="flex gap-2">
-                        <input 
-                          type="text" 
-                          className="write-num flex-1" 
-                          value={url}
-                          onChange={(e) => {
-                            const newUrls = [...freeUrls];
-                            newUrls[i] = e.target.value;
-                            setFreeUrls(newUrls);
-                          }}
-                          placeholder={`粘贴来源链接 ${i + 1}...`}
-                        />
-                        {freeUrls.length > 1 && (
-                          <button 
-                            onClick={() => setFreeUrls(freeUrls.filter((_, idx) => idx !== i))}
-                            className="px-2 text-muted hover:text-red-500"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Right Column: Supplementary Materials (Folded) */}
-                <div className="flex flex-col gap-4">
-                  <div 
-                    className="flex justify-between items-center cursor-pointer pb-2 border-b border-border hover:border-ink transition-colors group"
-                    onClick={() => setShowExtraInputs(!showExtraInputs)}
-                  >
-                    <label className="field-label !mb-0 cursor-pointer">补充素材 / 手动粘贴 (可选)</label>
-                    <span className="text-[0.7rem] text-muted group-hover:text-ink flex items-center gap-1 uppercase font-mono">
-                      {showExtraInputs ? '收起' : '展开补充框'} 
-                      <span className={`transform transition-transform ${showExtraInputs ? 'rotate-180' : ''}`}>▼</span>
-                    </span>
-                  </div>
-
-                  <AnimatePresence>
-                    {showExtraInputs && (
-                      <motion.div 
-                        initial={{ height: 0, opacity: 0 }}
-                        animate={{ height: 'auto', opacity: 1 }}
-                        exit={{ height: 0, opacity: 0 }}
-                        className="flex flex-col gap-4 overflow-hidden"
+          <section className={`materials${feedTab === 'materials' ? '' : ' is-hidden'}`}>
+                <div className="materials-head">
+                  <div className="materials-tabs">
+                    {[
+                      { id: 'hotlist', name: '实时热榜' },
+                      { id: 'rss', name: 'RSS订阅' },
+                      { id: 'discovery', name: '精选资讯' }
+                    ].map(tab => (
+                      <button
+                        key={tab.id}
+                        className={activeTab === tab.id ? 'on' : ''}
+                        onClick={() => setActiveTab(tab.id as any)}
                       >
-                        <div className="mt-2">
-                          <label className="text-[0.6rem] text-muted mb-2 uppercase font-mono block">主要内容粘贴 01</label>
-                          <textarea 
-                            className="write-num !h-[140px] !py-3 !resize-none !text-[0.8rem]" 
-                            value={freePastedContent}
-                            onChange={(e) => setFreePastedContent(e.target.value)}
-                            placeholder="粘贴第一份主要参考素材或微信文章正文..."
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[0.6rem] text-muted mb-2 uppercase font-mono block">补充资料粘贴 02</label>
-                          <textarea 
-                            className="write-num !h-[140px] !py-3 !resize-none !text-[0.8rem]" 
-                            value={freePastedContent2}
-                            onChange={(e) => setFreePastedContent2(e.target.value)}
-                            placeholder="粘贴补充信息、背景资料或辅助信源内容..."
-                          />
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                  
-                  {!showExtraInputs && (
-                    <div
-                      className="text-[0.7rem] text-muted/60 italic font-medium pt-4 bg-muted/5 p-4 border border-dashed border-border rounded cursor-pointer hover:border-ink hover:text-muted transition-colors"
-                      onClick={() => setShowExtraInputs(true)}
-                    >
-                      提示：如果链接（如微信、内网地址）难以抓取，请点击此处或上方展开按钮，手动将文章内容粘贴到补充框内，以便 AI 进行深度研判。
-                    </div>
-                  )}
-                </div>
-
-                <div className="free-write-full text-right mt-4">
-                  <button 
-                    className={`btn-fetch ${isAnalyzingFree ? 'opacity-50' : ''}`} 
-                    onClick={handleFreeAnalysis}
-                    disabled={isAnalyzingFree}
+                        {tab.name}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    className="materials-refresh"
+                    onClick={() => {
+                      if (activeTab === 'hotlist') fetchHotlist();
+                      else if (activeTab === 'rss') fetchRssItems();
+                      else if (activeTab === 'discovery') fetchGoogleNews();
+                    }}
+                    disabled={isFetchingRss || isDiscovering}
+                    title="刷新素材流"
                   >
-                    {isAnalyzingFree ? (
-                      <div className="flex items-center gap-2">
-                        <RefreshCw size={14} className="animate-spin" />
-                        正在深度语义分析...
-                      </div>
-                    ) : (
-                      '▶ 下一步：智能提取事实与推荐视角'
-                    )}
+                    <RefreshCw size={12} className={(isFetchingRss || isDiscovering) ? 'animate-spin' : ''} />
                   </button>
                 </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-8">
-                <div className="flex flex-col gap-6">
-                  <div className="bg-paper border border-border p-4 overflow-y-auto">
-                    <div className="text-[0.65rem] text-muted font-bold uppercase mb-4 flex items-center gap-2">
-                      <span className="w-1.5 h-1.5 bg-accent rounded-full"></span>
-                      核心事实研判 (Fact Analysis)
-                    </div>
-                    
-                    {freeSharedFacts.length > 0 && (
-                      <div className="mb-6">
-                        <div className="text-[0.6rem] text-ink/40 font-bold mb-2 uppercase tracking-widest bg-muted/10 px-2 py-1 inline-block">Shared / 共识事实</div>
-                        <ul className="space-y-2">
-                          {freeSharedFacts.map((f, i) => (
-                            <li key={i} className="text-[0.75rem] leading-relaxed text-ink/80 flex gap-2">
-                              <span className="text-muted font-mono">{i+1}.</span>
-                              {f}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {freeDiffFacts.length > 0 && (
-                      <div>
-                        <div className="text-[0.6rem] text-accent/60 font-bold mb-2 uppercase tracking-widest bg-accent/5 px-2 py-1 inline-block">Unique & Differences / 差异与特有提及</div>
-                        <ul className="space-y-2">
-                          {freeDiffFacts.map((f, i) => (
-                            <li key={i} className="text-[0.75rem] leading-relaxed text-ink/80 flex gap-2">
-                              <span className="text-muted font-mono">{i+1}.</span>
-                              {f}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {freeSharedFacts.length === 0 && freeDiffFacts.length === 0 && (
-                      <div className="text-muted italic text-xs">暂无事实记录</div>
-                    )}
-                  </div>
-
-                  <div className="flex flex-col gap-4">
-                    <div className="text-[0.65rem] text-muted font-bold uppercase mb-1 flex items-center gap-2">
-                      <span className="w-1.5 h-1.5 bg-blue rounded-full"></span>
-                      AI 推荐写作视角 (Select an Angle)
-                    </div>
-                    {freeRecommendedAngles.map((a, i) => {
-                      const isSelected = freeAngle.includes(a);
-                      return (
-                        <div 
-                          key={i} 
-                          className={`p-3 border transition-all cursor-pointer hover:border-ink hover:bg-white text-[0.8rem] leading-relaxed flex items-start gap-3 ${isSelected ? 'border-ink bg-white shadow-sm ring-1 ring-ink' : 'border-border bg-paper'}`}
-                          onClick={() => toggleFreeAngle(a)}
-                        >
-                          <div className={`mt-1.5 w-3 h-3 border flex-shrink-0 flex items-center justify-center ${isSelected ? 'bg-ink border-ink' : 'border-muted'}`}>
-                            {isSelected && <span className="text-[10px] text-white">✓</span>}
+                <div className="raw-list">
+                    {activeTab === 'hotlist' && (
+                      rawItems.length === 0 ? (
+                        <div className="text-[0.7rem] text-muted italic py-8 text-center">点击刷新抓取热榜</div>
+                      ) : (
+                        Object.entries(groupedRawItems).map(([name, list]: [string, any]) => (
+                          <div key={name}>
+                            <div className="raw-platform-header">{name}</div>
+                            {list.slice(0, name === '今日头条' ? 20 : 10).map((it: RawItem, i: number) => (
+                              <div className="raw-item" key={i}>
+                                <span className="raw-rank">{i + 1}</span>
+                                <a href={it.url} target="_blank" rel="noreferrer" className="raw-title">{it.title}</a>
+                                <button className="raw-write-btn" onClick={() => fillFreeWrite(it)}>
+                                  <SquarePen size={14} className="md:hidden" />
+                                  <span className="hidden md:inline">写这篇</span>
+                                </button>
+                              </div>
+                            ))}
                           </div>
-                          <div>
-                            <div className="font-bold mb-0.5 font-mono text-muted text-[0.6rem]">视角推荐 {i+1}</div>
-                            {a}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                        ))
+                      )
+                    )}
 
-                <div className="free-write-grid !mt-0 border-t border-border pt-6 flex flex-col gap-6">
-                  <div className="flex flex-col gap-6 free-write-full">
-                    <div className="border-b border-border pb-4">
-                      <label className="field-label">核心观点 / 补充细节 (补充自定义切入点)</label>
-                      <textarea
-                        className="write-num h-24 font-serif"
-                        value={freeAngle}
-                        onChange={(e) => setFreeAngle(e.target.value)}
-                        placeholder="已选视角内容将出现在此，您可以继续修改或补充..."
-                      />
-                    </div>
-                    <div className="border-b border-border pb-4">
-                      <label className="field-label">文章模式</label>
-                      <div className="flex flex-wrap gap-2">
-                        {[
-                          { v: 'fact_first', l: '事实优先' },
-                          { v: 'oped', l: '理念主导' },
-                        ].map(m => {
-                          const sel = freeStyle === m.v;
-                          return (
-                            <button
-                              key={m.v}
-                              className={`cat-btn inline-flex items-center gap-1.5 ${sel ? 'border-ink bg-white' : ''}`}
-                              onClick={() => setFreeStyle(m.v)}
-                            >
-                              {sel ? <span className="text-muted text-[0.65rem] leading-none">✓</span> : <span className="inline-block w-2 h-2 rounded-full border border-muted" />}
-                              {m.l}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                    <div className="border-b border-border pb-4">
-                      <label className="field-label">写作立场</label>
-                      <div className="flex flex-wrap gap-2">
-                        {[
-                          { v: 'editor', l: '主流情绪', tip: '以社会公约数为基调，反映大多数读者的直觉感受与情绪共鸣。不剑走偏锋、不标新立异，追求"大多数人都这么觉得"的天然正当性。适合需要凝聚共识、传递普遍关切的议题。' },
-                          { v: 'balance', l: '平衡派', tip: '先肯定再质疑，或先批评再理解——每论述一个方向，必用"但硬币的另一面是…"收束。拒绝单向度叙事，让正反双方都获得被听见的体面。适合争议性话题、需要展示思考复杂度的场景。' },
-                          { v: 'radical', l: '犀利批判', tip: '不满足于表面解释，直指结构性问题与利益格局。无惧得罪既得利益者，用"真正的问题是…"式句式揭开遮羞布。文风冷峻、不端不装，适合需要打破沉默、推翻常识性谬误的深度评论。' },
-                          { v: 'cause_effect', l: '前因后果', tip: '不急于下结论，先拉长时间轴——这件事的远因是什么？近因是什么？关键转折点在哪？如果A不发生，B还会发生吗？层层剥开因果链条，让读者看清"为什么会这样"而不是只看到"发生了什么"。' },
-                          { v: 'investor', l: '投资者视角', tip: '用资本市场的语言翻译一切：谁是赢家？谁在买单？护城河变宽了还是变窄了？估值逻辑是否被重新定价？不关心表态，只关心损益表。适合财经类选题、商业模式分析、行业格局变动。' },
-                        ].map(p => {
-                          const sel = freePersona === p.v;
-                          return (
-                            <span key={p.v} className="relative group">
-                              <button
-                                className={`cat-btn inline-flex items-center gap-1.5 ${sel ? 'border-ink bg-white' : ''}`}
-                                onClick={() => setFreePersona(p.v)}
-                              >
-                                {sel ? <span className="text-muted text-[0.65rem] leading-none">✓</span> : <span className="inline-block w-2 h-2 rounded-full border border-muted" />}
-                                {p.l}
-                              </button>
-                              <span className="persona-tip">{p.tip}</span>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                    <div>
-                      <label className="field-label">目标字数</label>
-                      <input
-                        type="number"
-                        className="write-num !w-full md:!w-auto"
-                        value={freeWordcount}
-                        onChange={(e) => setFreeWordcount(parseInt(e.target.value))}
-                        step="500" min="500" max="3000"
-                      />
-                    </div>
-                  </div>
-                  <div className="free-write-full text-right">
-                    <button className="btn-fetch" onClick={submitFreeWrite}>▶ 开始深度创作</button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-          )}
-
-          <div className="section-header !items-center border-t-3 border-double border-ink pt-8">
-            <div className="flex items-center gap-4">
-              <div className="section-title">今日推荐选题</div>
-              <button className="btn-fetch !py-1.5 !px-4 !text-[0.7rem]" onClick={startAnalysis} disabled={isAnalyzing}>
-                {isAnalyzing ? "筛选中..." : "AI筛选左侧新闻列表"}
-              </button>
-            </div>
-            <div className="font-mono text-[0.7rem] text-muted">{topicData.length || '--'} SELECTIONS</div>
-          </div>
-          <div id="resultList">
-            {topicData.length === 0 ? (
-              <div className="py-[100px] text-center text-muted">点击上方"AI筛选新闻"按钮获取今日选题</div>
-            ) : (
-              <AnimatePresence>
-                {topicData.map((topic, i) => (
-                    <motion.div 
-                      className="topic-card" 
-                      key={i}
-                      initial={{ opacity: 0, y: 20 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: i * 0.05 }}
-                      onClick={() => openWriteDialog(i)}
-                    >
-                    <div className="card-rank">{(i + 1).toString().padStart(2, '0')}</div>
-                    <div className="card-body">
-                      <div className="card-title">
-                        <a href={topic.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>{topic.title}</a>
-                      </div>
-                      <div className="card-angles">
-                        {topic.angles.map((a, j) => (
-                          <div className="angle-item" key={j}>
-                            <div className="flex items-start gap-2 mb-2">
-                              <span className="angle-num mt-0.5">视角 {j+1}</span>
-                              <div className="text-[0.8rem] text-ink leading-relaxed">
-                                {a}
+                    {activeTab === 'rss' && (
+                      rssItems.length === 0 ? (
+                        <div className="text-[0.7rem] text-muted italic py-8 text-center">点击刷新同步 RSS</div>
+                      ) : (
+                        rssItems.slice(0, 30).map((item, i) => (
+                          <div className="raw-item" key={i}>
+                            <div className="flex flex-col gap-1 w-full">
+                              <div className="flex justify-between items-start gap-2">
+                                <span className="text-[0.6rem] bg-cream px-1 border border-border text-muted whitespace-nowrap">{item._sourceName}</span>
+                                <span className="text-[0.55rem] text-muted font-mono">{item.pubDate ? new Date(item.pubDate).toLocaleDateString() : ''}</span>
+                              </div>
+                              <a href={item.link} target="_blank" rel="noreferrer" className="raw-title">{item.title}</a>
+                              <div className="flex justify-end">
+                                <button className="raw-write-btn" onClick={() => fillFreeWrite({ title: item.title, url: item.link, _sourceName: item._sourceName })}>
+                                  <SquarePen size={14} className="md:hidden" />
+                                  <span className="hidden md:inline">写这篇</span>
+                                </button>
                               </div>
                             </div>
                           </div>
+                        ))
+                      )
+                    )}
+
+                    {activeTab === 'discovery' && (
+                      discoveryItems.length === 0 ? (
+                        <div className="text-[0.7rem] text-muted italic py-8 text-center">点击刷新获取精选资讯</div>
+                      ) : (
+                        discoveryItems.map((item, i) => (
+                          <div className="raw-item" key={i}>
+                            <div className="flex flex-col gap-1 w-full">
+                              <div className="flex justify-between items-center gap-2">
+                                <span className="text-[0.6rem] bg-blue-50/40 text-blue-400/90 px-1.5 py-0.5 rounded border border-blue-100/30 font-medium uppercase tracking-wider">{item._sourceName}</span>
+                                {item.pubDate && (
+                                  <span className="text-[0.55rem] text-muted font-mono">
+                                    {formatDate(item.pubDate)}
+                                  </span>
+                                )}
+                              </div>
+                              <a href={item.url} target="_blank" rel="noreferrer" className="raw-title">{item.title}</a>
+                              <div className="flex justify-end">
+                                <button className="raw-write-btn" onClick={() => fillFreeWrite(item)}>
+                                  <SquarePen size={14} className="md:hidden" />
+                                  <span className="hidden md:inline">写这篇</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                      )
+                    )}
+                  </div>
+          </section>
+        </aside>
+
+        <div id="workCol" className={`write-col${activeCard ? ' is-detail' : ''}`}>
+          <div className="write-compose" style={{ display: activeCard ? 'none' : 'block' }}>
+            <div className="mode-row">
+              <div className="mode-switch">
+                <button
+                  className={writeMode === 'direct' ? 'on' : ''}
+                  onClick={() => setWriteMode('direct')}
+                >
+                  📝 原料直达
+                </button>
+                <button
+                  className={writeMode === 'search' ? 'on' : ''}
+                  onClick={() => setWriteMode('search')}
+                >
+                  🔍 选题检索
+                </button>
+              </div>
+            </div>
+
+            <div id="writePanel">
+              {writeMode === 'search' ? (
+                <div key={searchSeed.nonce} className="free-write-section !border-t-0 !pt-0 !pb-10 !bg-transparent">
+                  <TopicSearchPanel
+                    initialTopic={searchSeed.topic}
+                    onImport={async (facts, refs, title) => {
+                      // Build labeled source contents from selected article summaries
+                      const sourceContents = refs.map((r, i) => ({
+                        id: `链接${i+1}`,
+                        content: `标题: ${r.title}\n来源: ${r.source}\n摘要: ${facts[i] || ''}`,
+                      }));
+
+                      // Pre-fill form state (needed before analysis for UX)
+                      setFreeTitle(title);
+                      const urls = refs.map(r => r.url).filter(u => u && u.startsWith('http'));
+                      setFreeUrls(urls.length > 0 ? urls : ['', '']);
+                      setFreePastedContent('');
+                      setFreePastedContent2('');
+                      setFreeStyle('fact_first');
+                      setFreePersona('cause_effect');
+                      setFreeWordcount(1000);
+
+                      // Switch to direct mode so user sees the progress
+                      setWriteMode('direct');
+                      setPullCard(null);
+                      setIsAnalyzingFree(true);
+                      setStatusBar('正在对选中文章进行多源事实提取与视角分析...');
+
+                      try {
+                        const { sharedFacts, diffFacts, angles } = await runMultiSourceAnalysis(sourceContents);
+
+                        setFreeSharedFacts(sharedFacts);
+                        setFreeDiffFacts(diffFacts);
+                        setFreeRecommendedAngles(angles);
+                        setFreeAngle('');
+                        setFreeStep(2);
+                        setStatusBar(`分析完成：${sharedFacts.length}条事实 · ${angles.length}个视角 · 请选择立场后开始创作`);
+                        setTimeout(() => {
+                          document.getElementById('freeWriteSection')?.scrollIntoView({ behavior: 'smooth' });
+                        }, 200);
+                      } catch (e: any) {
+                        console.error('Topic search analysis failed:', e);
+                        setStatusBar(`分析失败: ${e.message}`);
+                        // Fallback: still go to step 2 with raw summaries as facts
+                        setFreeSharedFacts(facts);
+                        setFreeDiffFacts([]);
+                        setFreeRecommendedAngles([]);
+                        setFreeAngle('');
+                        setFreeStep(2);
+                        setTimeout(() => {
+                          document.getElementById('freeWriteSection')?.scrollIntoView({ behavior: 'smooth' });
+                        }, 200);
+                      } finally {
+                        setIsAnalyzingFree(false);
+                      }
+                    }}
+                  />
+                </div>
+              ) : (
+              <div id="freeWriteSection" className="free-write-section !border-t-0 !pt-0 !pb-10 !bg-transparent">
+                <div className="flex justify-between items-center mb-4">
+                  {freeStep === 2 && (
+                    <button 
+                      className="text-[0.65rem] text-muted hover:text-ink underline uppercase font-mono"
+                      onClick={() => setFreeStep(1)}
+                    >
+                      重置选题 / 返回上一步
+                    </button>
+                  )}
+                </div>
+
+                {freeStep === 1 ? (
+                  <div className="free-write-grid !gap-x-12">
+                    {/* Left Column: Title & Links */}
+                    <div className="flex flex-col gap-6">
+                      <div>
+                        <label className="field-label">选题标题 / 核心事件</label>
+                        <input 
+                          className="write-num" 
+                          value={freeTitle}
+                          onChange={(e) => setFreeTitle(e.target.value)}
+                          placeholder="在此输入你想探讨的话题..."
+                        />
+                      </div>
+                      <div className="flex flex-col gap-3">
+                        <div className="flex justify-between items-end">
+                          <label className="field-label">参考链接 ({freeUrls.length})</label>
+                          {freeUrls.length < 6 && (
+                            <button 
+                              onClick={() => setFreeUrls([...freeUrls, ''])}
+                              className="text-[0.6rem] bg-ink text-white px-2 py-0.5 font-bold hover:bg-accent transition-colors"
+                            >
+                              + 添加链接
+                            </button>
+                          )}
+                        </div>
+                        {freeUrls.map((url, i) => (
+                          <div key={i} className="flex gap-2">
+                            <input 
+                              type="text" 
+                              className="write-num flex-1" 
+                              value={url}
+                              onChange={(e) => {
+                                const newUrls = [...freeUrls];
+                                newUrls[i] = e.target.value;
+                                setFreeUrls(newUrls);
+                              }}
+                              placeholder={`粘贴来源链接 ${i + 1}...`}
+                            />
+                            {freeUrls.length > 1 && (
+                              <button 
+                                onClick={() => setFreeUrls(freeUrls.filter((_, idx) => idx !== i))}
+                                className="px-2 text-muted hover:text-red-500"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
                         ))}
                       </div>
-                      <button 
-                        className="cat-btn mt-3 border-gold text-gold" 
-                        onClick={(e) => { e.stopPropagation(); openWriteDialog(i); }}
-                      >
-                        ✍ 写这篇
-                      </button>
                     </div>
-                  </motion.div>
-                ))}
-              </AnimatePresence>
-            )}
-          </div>
-        </div>
-      </div>
 
-      {/* Write Dialog */}
-      <AnimatePresence>
-        {showWriteDialog && (
-          <motion.div 
-            className="fixed inset-0 bg-black/85 z-[200] flex items-center justify-center p-4"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-          >
-            <motion.div 
-              className="bg-paper text-ink w-full max-w-[600px] p-[35px] border border-ink relative shadow-2xl"
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
-            >
-              <div className="font-black text-[1.2rem] mb-5 leading-[1.4] font-display">{topicData[currentIdx!]?.title}</div>
-            <div className="font-mono text-[0.65rem] text-muted mb-2">选择写作角度 (可多选)</div>
-            <div className="mb-5 bg-cream p-[15px] border border-border max-h-[220px] overflow-y-auto">
-              {topicData[currentIdx!]?.angles.map((a, i) => (
-                <label key={i} className="block mb-[12px] cursor-pointer group">
-                  <div className="flex items-start gap-2">
-                    <input 
-                      type="checkbox" 
-                      className="mt-1"
-                      checked={selectedAngles.includes(i)}
-                      onChange={(e) => {
-                        if (e.target.checked) setSelectedAngles([...selectedAngles, i]);
-                        else setSelectedAngles(selectedAngles.filter(idx => idx !== i));
-                      }}
-                    /> 
-                    <div className="flex-1 text-[0.85rem] text-ink leading-snug group-hover:text-accent transition-colors">
-                      {a}
+                    {/* Right Column: Supplementary Materials (Folded) */}
+                    <div className="flex flex-col gap-4">
+                      <div 
+                        className="flex justify-between items-center cursor-pointer pb-2 border-b border-border hover:border-ink transition-colors group"
+                        onClick={() => setShowExtraInputs(!showExtraInputs)}
+                      >
+                        <label className="field-label !mb-0 cursor-pointer">补充素材 / 手动粘贴 (可选)</label>
+                        <span className="text-[0.7rem] text-muted group-hover:text-ink flex items-center gap-1 uppercase font-mono">
+                          {showExtraInputs ? '收起' : '展开补充框'} 
+                          <span className={`transform transition-transform ${showExtraInputs ? 'rotate-180' : ''}`}>▼</span>
+                        </span>
+                      </div>
+
+                      <AnimatePresence>
+                        {showExtraInputs && (
+                          <motion.div 
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: 'auto', opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            className="flex flex-col gap-4 overflow-hidden"
+                          >
+                            <div className="mt-2">
+                              <label className="text-[0.6rem] text-muted mb-2 uppercase font-mono block">主要内容粘贴 01</label>
+                              <textarea 
+                                className="write-num !h-[140px] !py-3 !resize-none !text-[0.8rem]" 
+                                value={freePastedContent}
+                                onChange={(e) => setFreePastedContent(e.target.value)}
+                                placeholder="粘贴第一份主要参考素材或微信文章正文..."
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[0.6rem] text-muted mb-2 uppercase font-mono block">补充资料粘贴 02</label>
+                              <textarea 
+                                className="write-num !h-[140px] !py-3 !resize-none !text-[0.8rem]" 
+                                value={freePastedContent2}
+                                onChange={(e) => setFreePastedContent2(e.target.value)}
+                                placeholder="粘贴补充信息、背景资料或辅助信源内容..."
+                              />
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                  
+                      {!showExtraInputs && (
+                        <div
+                          className="text-[0.7rem] text-muted/60 italic font-medium pt-4 bg-muted/5 p-4 border border-dashed border-border rounded cursor-pointer hover:border-ink hover:text-muted transition-colors"
+                          onClick={() => setShowExtraInputs(true)}
+                        >
+                          提示：如果链接（如微信、内网地址）难以抓取，请点击此处或上方展开按钮，手动将文章内容粘贴到补充框内，以便 AI 进行深度研判。
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="free-write-full text-right mt-4">
+                      <button 
+                        className={`btn-fetch ${isAnalyzingFree ? 'opacity-50' : ''}`} 
+                        onClick={handleFreeAnalysis}
+                        disabled={isAnalyzingFree}
+                      >
+                        {isAnalyzingFree ? (
+                          <div className="flex items-center gap-2">
+                            <RefreshCw size={14} className="animate-spin" />
+                            正在深度语义分析...
+                          </div>
+                        ) : (
+                          '▶ 下一步：智能提取事实与推荐视角'
+                        )}
+                      </button>
                     </div>
                   </div>
-                </label>
-              ))}
-              <label className="block mb-[10px] cursor-pointer text-[0.9rem]">
-                <input 
-                  type="checkbox" 
-                  checked={customAngleToggle}
-                  onChange={(e) => setCustomAngleToggle(e.target.checked)}
-                /> 自定义补充视角...
-              </label>
-              {customAngleToggle && (
-                <input 
-                  type="text" 
-                  className="write-num w-full mb-[10px]" 
-                  value={customAngleInput}
-                  onChange={(e) => setCustomAngleInput(e.target.value)}
-                  placeholder="输入要补充的视角，将与上方勾选项融合..."
-                />
-              )}
-            </div>
-            
-            <div className="grid grid-cols-2 gap-[15px] mb-[25px]">
-              <div>
-                <label className="text-[0.65rem] text-muted block mb-[5px]">文章模式</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { v: 'fact_first', l: '事实优先' },
-                    { v: 'oped', l: '理念主导' },
-                  ].map(m => {
-                    const sel = diagStyle === m.v;
-                    return (
-                      <button
-                        key={m.v}
-                        className={`cat-btn inline-flex items-center gap-1.5 ${sel ? 'border-ink bg-white' : ''}`}
-                        onClick={() => setDiagStyle(m.v)}
-                      >
-                        {sel ? <span className="text-muted text-[0.65rem] leading-none">✓</span> : <span className="inline-block w-2 h-2 rounded-full border border-muted" />}
-                        {m.l}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-              <div>
-                <label className="text-[0.65rem] text-muted block mb-[5px]">写作立场</label>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { v: 'editor', l: '主流情绪', tip: '以社会公约数为基调，反映大多数读者的直觉感受与情绪共鸣。不剑走偏锋、不标新立异，追求"大多数人都这么觉得"的天然正当性。适合需要凝聚共识、传递普遍关切的议题。' },
-                    { v: 'balance', l: '平衡派', tip: '先肯定再质疑，或先批评再理解——每论述一个方向，必用"但硬币的另一面是…"收束。拒绝单向度叙事，让正反双方都获得被听见的体面。适合争议性话题、需要展示思考复杂度的场景。' },
-                    { v: 'radical', l: '犀利批判', tip: '不满足于表面解释，直指结构性问题与利益格局。无惧得罪既得利益者，用"真正的问题是…"式句式揭开遮羞布。文风冷峻、不端不装，适合需要打破沉默、推翻常识性谬误的深度评论。' },
-                    { v: 'cause_effect', l: '前因后果', tip: '不急于下结论，先拉长时间轴——这件事的远因是什么？近因是什么？关键转折点在哪？如果A不发生，B还会发生吗？层层剥开因果链条，让读者看清"为什么会这样"而不是只看到"发生了什么"。' },
-                    { v: 'investor', l: '投资者视角', tip: '用资本市场的语言翻译一切：谁是赢家？谁在买单？护城河变宽了还是变窄了？估值逻辑是否被重新定价？不关心表态，只关心损益表。适合财经类选题、商业模式分析、行业格局变动。' },
-                  ].map(p => {
-                    const sel = diagPersona === p.v;
-                    return (
-                      <span key={p.v} className="relative group">
-                        <button
-                          className={`cat-btn inline-flex items-center gap-1.5 ${sel ? 'border-ink bg-white' : ''}`}
-                          onClick={() => setDiagPersona(p.v)}
-                        >
-                          {sel ? <span className="text-muted text-[0.65rem] leading-none">✓</span> : <span className="inline-block w-2 h-2 rounded-full border border-muted" />}
-                          {p.l}
-                        </button>
-                        <span className="persona-tip">{p.tip}</span>
-                      </span>
-                    );
-                  })}
-                </div>
-              </div>
-              <div>
-                <label className="text-[0.65rem] text-muted block mb-[5px]">目标字数</label>
-                <input
-                  type="number"
-                  className="write-num"
-                  value={diagWordcount}
-                  onChange={(e) => setDiagWordcount(parseInt(e.target.value))}
-                  step="500" min="500" max="3000"
-                />
-              </div>
-            </div>
-            <div className="text-right">
-              <button onClick={() => setShowWriteDialog(false)} className="bg-none border-none mr-[15px] cursor-pointer font-mono text-[0.7rem] hover:underline">CANCEL</button>
-              <button className="btn-fetch" onClick={submitFromDialog}>START WRITING</button>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-      </AnimatePresence>
+                ) : (
+                  <div className="flex flex-col gap-8">
+                    <div className="flex flex-col gap-6">
+                      <div className="bg-paper border border-border p-4 overflow-y-auto">
+                        <div className="text-[0.65rem] text-muted font-bold uppercase mb-4 flex items-center gap-2">
+                          <span className="w-1.5 h-1.5 bg-accent rounded-full"></span>
+                          核心事实研判 (Fact Analysis)
+                        </div>
+                    
+                        {freeSharedFacts.length > 0 && (
+                          <div className="mb-6">
+                            <div className="text-[0.6rem] text-ink/40 font-bold mb-2 uppercase tracking-widest bg-muted/10 px-2 py-1 inline-block">Shared / 共识事实</div>
+                            <ul className="space-y-2">
+                              {freeSharedFacts.map((f, i) => (
+                                <li key={i} className="text-[0.75rem] leading-relaxed text-ink/80 flex gap-2">
+                                  <span className="text-muted font-mono">{i+1}.</span>
+                                  {f}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
 
+                        {freeDiffFacts.length > 0 && (
+                          <div>
+                            <div className="text-[0.6rem] text-accent/60 font-bold mb-2 uppercase tracking-widest bg-accent/5 px-2 py-1 inline-block">Unique & Differences / 差异与特有提及</div>
+                            <ul className="space-y-2">
+                              {freeDiffFacts.map((f, i) => (
+                                <li key={i} className="text-[0.75rem] leading-relaxed text-ink/80 flex gap-2">
+                                  <span className="text-muted font-mono">{i+1}.</span>
+                                  {f}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {freeSharedFacts.length === 0 && freeDiffFacts.length === 0 && (
+                          <div className="text-muted italic text-xs">暂无事实记录</div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col gap-4">
+                        <div className="text-[0.65rem] text-muted font-bold uppercase mb-1 flex items-center gap-2">
+                          <span className="w-1.5 h-1.5 bg-blue rounded-full"></span>
+                          AI 推荐写作视角 (Select an Angle)
+                        </div>
+                        {freeRecommendedAngles.map((a, i) => {
+                          const isSelected = freeAngle.includes(a);
+                          return (
+                            <div 
+                              key={i} 
+                              className={`p-3 border transition-all cursor-pointer hover:border-ink hover:bg-white text-[0.8rem] leading-relaxed flex items-start gap-3 ${isSelected ? 'border-ink bg-white shadow-sm ring-1 ring-ink' : 'border-border bg-paper'}`}
+                              onClick={() => toggleFreeAngle(a)}
+                            >
+                              <div className={`mt-1.5 w-3 h-3 border flex-shrink-0 flex items-center justify-center ${isSelected ? 'bg-ink border-ink' : 'border-muted'}`}>
+                                {isSelected && <span className="text-[10px] text-white">✓</span>}
+                              </div>
+                              <div>
+                                <div className="font-bold mb-0.5 font-mono text-muted text-[0.6rem]">视角推荐 {i+1}</div>
+                                {a}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="free-write-grid !mt-0 border-t border-border pt-6 flex flex-col gap-6">
+                      <div className="flex flex-col gap-6 free-write-full">
+                        <div className="border-b border-border pb-4">
+                          <label className="field-label">核心观点 / 补充细节 (补充自定义切入点)</label>
+                          <textarea
+                            className="write-num h-24 font-serif"
+                            value={freeAngle}
+                            onChange={(e) => setFreeAngle(e.target.value)}
+                            placeholder="已选视角内容将出现在此，您可以继续修改或补充..."
+                          />
+                        </div>
+                        <div className="border-b border-border pb-4">
+                          <label className="field-label">文章模式</label>
+                          <div className="flex flex-wrap gap-2">
+                            {[
+                              { v: 'fact_first', l: '事实优先' },
+                              { v: 'oped', l: '理念主导' },
+                            ].map(m => {
+                              const sel = freeStyle === m.v;
+                              return (
+                                <button
+                                  key={m.v}
+                                  className={`cat-btn inline-flex items-center gap-1.5 ${sel ? 'border-ink bg-white' : ''}`}
+                                  onClick={() => setFreeStyle(m.v)}
+                                >
+                                  {sel ? <span className="text-muted text-[0.65rem] leading-none">✓</span> : <span className="inline-block w-2 h-2 rounded-full border border-muted" />}
+                                  {m.l}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <div className="border-b border-border pb-4">
+                          <label className="field-label">写作立场</label>
+                          <div className="flex flex-wrap gap-2">
+                            {[
+                              { v: 'editor', l: '主流情绪', tip: '以社会公约数为基调，反映大多数读者的直觉感受与情绪共鸣。不剑走偏锋、不标新立异，追求"大多数人都这么觉得"的天然正当性。适合需要凝聚共识、传递普遍关切的议题。' },
+                              { v: 'balance', l: '平衡派', tip: '先肯定再质疑，或先批评再理解——每论述一个方向，必用"但硬币的另一面是…"收束。拒绝单向度叙事，让正反双方都获得被听见的体面。适合争议性话题、需要展示思考复杂度的场景。' },
+                              { v: 'radical', l: '犀利批判', tip: '不满足于表面解释，直指结构性问题与利益格局。无惧得罪既得利益者，用"真正的问题是…"式句式揭开遮羞布。文风冷峻、不端不装，适合需要打破沉默、推翻常识性谬误的深度评论。' },
+                              { v: 'cause_effect', l: '前因后果', tip: '不急于下结论，先拉长时间轴——这件事的远因是什么？近因是什么？关键转折点在哪？如果A不发生，B还会发生吗？层层剥开因果链条，让读者看清"为什么会这样"而不是只看到"发生了什么"。' },
+                              { v: 'investor', l: '投资者视角', tip: '用资本市场的语言翻译一切：谁是赢家？谁在买单？护城河变宽了还是变窄了？估值逻辑是否被重新定价？不关心表态，只关心损益表。适合财经类选题、商业模式分析、行业格局变动。' },
+                            ].map(p => {
+                              const sel = freePersona === p.v;
+                              return (
+                                <span key={p.v} className="relative group">
+                                  <button
+                                    className={`cat-btn inline-flex items-center gap-1.5 ${sel ? 'border-ink bg-white' : ''}`}
+                                    onClick={() => setFreePersona(p.v)}
+                                  >
+                                    {sel ? <span className="text-muted text-[0.65rem] leading-none">✓</span> : <span className="inline-block w-2 h-2 rounded-full border border-muted" />}
+                                    {p.l}
+                                  </button>
+                                  <span className="persona-tip">{p.tip}</span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <div>
+                          <label className="field-label">目标字数</label>
+                          <input
+                            type="number"
+                            className="write-num !w-full md:!w-auto"
+                            value={freeWordcount}
+                            onChange={(e) => setFreeWordcount(parseInt(e.target.value))}
+                            step="500" min="500" max="3000"
+                          />
+                        </div>
+                      </div>
+                      <div className="free-write-full text-right">
+                        <button className="btn-fetch" onClick={submitFreeWrite}>▶ 开始深度创作</button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+              )}
+
+            </div>
+          </div>
+          {activeCard && (
+            <TopicDetail
+              card={activeCard}
+              onWrite={(card) => { fillFromTopicCard(card); setActiveCard(null); }}
+              onClose={() => setActiveCard(null)}
+            />
+          )}
+        </div>
+      </div>
       {/* Draft Overlay */}
       <AnimatePresence>
         {showDraft && (

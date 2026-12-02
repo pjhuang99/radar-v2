@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# 本地工具与设计稿，不进仓库
+.claude/
+.tmpbuild/
+mockups/

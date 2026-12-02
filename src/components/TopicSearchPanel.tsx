@@ -27,6 +27,8 @@ interface TopicSearchPanelProps {
     refs: { title: string; url: string; source: string; content?: string }[],
     title: string
   ) => void;
+  /** 从选题池带进来的检索词（没有原文的卡片） */
+  initialTopic?: string;
 }
 
 type TabKey = 'deepseek' | 'sina';
@@ -37,8 +39,8 @@ const TAB_LABELS: Record<TabKey, string> = {
   sina: '新浪新闻',
 };
 
-export default function TopicSearchPanel({ onImport }: TopicSearchPanelProps) {
-  const [topic, setTopic] = useState('');
+export default function TopicSearchPanel({ onImport, initialTopic }: TopicSearchPanelProps) {
+  const [topic, setTopic] = useState(initialTopic || '');
   const [freshness, setFreshness] = useState<string>('day');
   const [step, setStep] = useState<'input' | 'searching' | 'results'>('input');
   const [activeTab, setActiveTab] = useState<TabKey>('deepseek');
