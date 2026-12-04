@@ -222,6 +222,26 @@ function topicRowToItem(r: Record<string, any>, withContent = false) {
   return item;
 }
 
+// ── 同行评论稿 ──────────────────────────────────────────────────────────────
+// comment_articles 是另一张表（只存标题/链接/来源/时间，没有正文、没有状态），
+// 不要和 topic_cards 混查。生产端保留 7 天，前端按 created_at 倒序展示。
+
+const COMMENT_LIST_COLUMNS = "id, title, url, source, channel, author, published_at, created_at";
+
+function commentRowToItem(r: Record<string, any>) {
+  return {
+    id: r.id,
+    title: r.title || "",
+    url: r.url || "",
+    source: r.source || "",
+    channel: r.channel || "",
+    author: r.author || "",
+    publishedAt: r.published_at || "",
+    // 部分源（极目、澎湃舆论场）的 published_at 其实是入库时间，统一用 created_at 排序/显示
+    createdAt: r.created_at || "",
+  };
+}
+
 // ── Main export: register all routes on an Express app ───────────────────────
 
 export function registerSharedRoutes(app: express.Express) {
@@ -603,6 +623,56 @@ export function registerSharedRoutes(app: express.Express) {
       }
       if (/no such table/i.test(msg)) {
         return res.json({ ok: true, generatedAt: new Date().toISOString(), heartbeat: null, total: 0, hasMore: false, items: [] });
+      }
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // ── Peer Comment Feed (Turso, comment_articles) ────────────────────────
+  // GET /api/comments?limit=100&offset=0&source=澎湃新闻&hours=240
+  app.get("/api/comments", async (req, res) => {
+    try {
+      const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? "100"), 10) || 100, 1), 200);
+      const offset = Math.max(parseInt(String(req.query.offset ?? "0"), 10) || 0, 0);
+      const hours = Math.min(Math.max(parseFloat(String(req.query.hours ?? "240")) || 240, 1), 24 * 30);
+      const source = String(req.query.source || "");
+      const since = new Date(Date.now() - hours * 3600_000).toISOString();
+
+      let where = "created_at >= ?";
+      const whereArgs: TursoArg[] = [{ type: "text", value: since }];
+      if (source) {
+        where += " AND source = ?";
+        whereArgs.push({ type: "text", value: source });
+      }
+
+      const [rows, cnt, srcRows] = await Promise.all([
+        tursoQuery(
+          `SELECT ${COMMENT_LIST_COLUMNS} FROM comment_articles WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+          [...whereArgs, { type: "integer", value: String(limit) }, { type: "integer", value: String(offset) }],
+        ),
+        tursoQuery(`SELECT count(*) AS n FROM comment_articles WHERE ${where}`, whereArgs),
+        // 来源统计不受 source 过滤影响，选了某个源筛选项也不会只剩一项
+        tursoQuery(
+          "SELECT source, count(*) AS n FROM comment_articles WHERE created_at >= ? GROUP BY source ORDER BY n DESC",
+          [{ type: "text", value: since }],
+        ),
+      ]);
+
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        ok: true,
+        generatedAt: new Date().toISOString(),
+        total: Number(cnt[0]?.n || 0),
+        sources: srcRows.map((r) => ({ name: String(r.source || "未知"), count: Number(r.n || 0) })),
+        items: rows.map(commentRowToItem),
+      });
+    } catch (e: any) {
+      const msg = String(e?.message || e);
+      if (msg === "TURSO_NOT_CONFIGURED") {
+        return res.status(500).json({ ok: false, error: "TURSO_DATABASE_URL / TURSO_AUTH_TOKEN 未配置" });
+      }
+      if (/no such table/i.test(msg)) {
+        return res.json({ ok: true, generatedAt: new Date().toISOString(), total: 0, sources: [], items: [] });
       }
       return res.status(500).json({ ok: false, error: msg });
     }

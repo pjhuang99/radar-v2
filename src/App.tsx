@@ -4,6 +4,7 @@ import { Rss, Plus, Trash2, RefreshCw, ExternalLink, Volume2, SquarePen, ShieldC
 import TopicSearchPanel from './components/TopicSearchPanel';
 import TopicPoolPanel from './components/TopicPoolPanel';
 import TopicDetail from './components/TopicDetail';
+import CommentFeed from './components/CommentFeed';
 import FactCheckPanel from './components/FactCheckPanel';
 import type { TopicCard } from './lib/topics';
 import {
@@ -318,7 +319,7 @@ export default function App() {
   const [searchSeed, setSearchSeed] = useState<{ topic: string; nonce: number }>({ topic: '', nonce: 0 });
   // 右栏状态：null = 写稿区；有值 = 看正文
   const [activeCard, setActiveCard] = useState<TopicCard | null>(null);
-  const [feedTab, setFeedTab] = useState<'pool' | 'materials'>('pool');
+  const [feedTab, setFeedTab] = useState<'pool' | 'materials' | 'comments'>('pool');
 
   // Draft State
   const [showDraft, setShowDraft] = useState(false);
@@ -1894,11 +1895,23 @@ ${combinedContent}
             >
               素材流
             </button>
+            <button
+              className={feedTab === 'comments' ? 'on' : ''}
+              onClick={() => setFeedTab('comments')}
+            >
+              同行评论稿
+            </button>
           </div>
 
           <div className={`feed-pane${feedTab === 'pool' ? '' : ' is-hidden'}`}>
             <TopicPoolPanel onOpen={openTopicDetail} onWrite={fillFromTopicCard} />
           </div>
+
+          {feedTab === 'comments' && (
+            <div className="feed-pane">
+              <CommentFeed />
+            </div>
+          )}
 
           <section className={`materials${feedTab === 'materials' ? '' : ' is-hidden'}`}>
                 <div className="materials-head">
