@@ -554,8 +554,9 @@ body {
 
 .detail-body {
   max-width:68ch;
-  font-family: var(--font-serif);
-  font-size:0.95rem; line-height:1.9; color:rgba(26,18,8,0.9);
+  /* 正文用无衬线体：长文阅读比宋体省眼睛 */
+  font-family: var(--font-sans);
+  font-size:0.95rem; line-height:1.85; letter-spacing:0.01em; color:rgba(26,18,8,0.9);
 }
 .detail-body p { margin-bottom:1em; text-align:justify; }
 

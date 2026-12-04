@@ -108,7 +108,10 @@ export default function TopicDetail({ card, onWrite, onClose }: TopicDetailProps
       </div>
 
       <header className="detail-head">
-        <h1 className="detail-title">{card.title}</h1>
+        {/* 阅读态用媒体原标题；没有原标题时退回评论标题 */}
+        <h1 className="detail-title" title={`评论标题：${card.title}`}>
+          {card.sourceTitle || card.title}
+        </h1>
         <div className="detail-meta">
           <span>{card.issueType || '未分类'}</span>
           <span className="sep">/</span>
