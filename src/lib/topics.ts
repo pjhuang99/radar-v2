@@ -34,6 +34,8 @@ export interface TopicCard {
   content?: string;
   /** 生产端是否已经落库正文列（老库没有时要现抓兜底） */
   contentSupported?: boolean;
+  /** 列表用：从原文正文裁出的导语（已跳过与标题重复的行），没有正文时为空 */
+  lead?: string;
 }
 
 export interface TopicHeartbeat {

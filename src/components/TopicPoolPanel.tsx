@@ -179,7 +179,11 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
                 {card.sourceTitle || card.title}
               </h3>
 
-              {card.event && <p className="pool-fact">{card.event}</p>}
+              {(() => {
+                // 标题下优先显示原文导语（带增量）；没有正文时才退回 LLM 的事件概述
+                const brief = (card.lead || '').trim() || card.event;
+                return brief ? <p className="pool-fact">{brief}</p> : null;
+              })()}
             </li>
           ))}
         </ol>

@@ -158,9 +158,37 @@ async function tursoQuery(sql: string, args: TursoArg[] = []): Promise<Record<st
   });
 }
 
-// 列表不查 content：一张卡最多 4000 字，20 条会把响应撑大；正文只在 ?id= 详情里取
+// 列表不查 content：一张卡最多 4000 字，20 条会把响应撑大；正文只在 ?id= 详情里取。
+// 但取正文前 600 字来算「导语」，卡片标题下那一行用它，避免和原文标题重复。
 const TOPIC_LIST_COLUMNS =
-  "id, title, event, angle, must_verify, keywords, source_title, source_url, source_name, platform, heat, issue_type, score, space, status, created_at, content_len, content_ok";
+  "id, title, event, angle, must_verify, keywords, source_title, source_url, source_name, platform, heat, issue_type, score, space, status, created_at, content_len, content_ok, substr(content, 1, 600) AS content_head";
+
+/** 从正文开头裁一段导语：跳过和原文标题重复的行，取第一段够长的正文 */
+function extractLead(head: string, title: string): string {
+  if (!head) return "";
+  const norm = (s: string) =>
+    s.replace(/^(no\.?\s*\d+|\d+\s*[.、．]|[#※·]+)\s*/i, "").replace(/\s+/g, "");
+  const t = norm(title);
+  const overlap = (line: string) => {
+    const l = norm(line);
+    if (!t || !l) return false;
+    if (l.includes(t) || t.includes(l)) return true;
+    // 列表稿常见「NO.1 <标题>」：去掉序号后开头和标题一样，也算重复
+    if (l.length >= 8 && t.length >= 8 && (l.startsWith(t.slice(0, 8)) || t.startsWith(l.slice(0, 8)))) return true;
+    let hit = 0;
+    for (const ch of t) if (l.includes(ch)) hit++;
+    return hit / t.length >= 0.85;
+  };
+
+  const lines = head.split("\n").map((l) => l.trim()).filter(Boolean);
+  const clean = lines.filter((l) => !overlap(l));
+  const lead = clean.find((l) => l.length >= 30) || clean[0] || "";
+  if (lead.length <= 150) return lead;
+  // 截到句末，避免半句
+  const cut = lead.slice(0, 150);
+  const end = Math.max(cut.lastIndexOf("。"), cut.lastIndexOf("！"), cut.lastIndexOf("？"));
+  return end > 60 ? cut.slice(0, end + 1) : cut + "…";
+}
 
 function topicRowToItem(r: Record<string, any>, withContent = false) {
   let mustVerify: string[] = [];
@@ -189,6 +217,8 @@ function topicRowToItem(r: Record<string, any>, withContent = false) {
     // 正文：列表只给长度和有无，避免响应变大；详情（?id=）才带 content
     contentLen: Number(r.content_len || 0),
     hasContent: Number(r.content_ok || 0) === 1 && (withContent ? Boolean(String(r.content || "").trim()) : true),
+    // 卡片标题下那一行：优先用原文导语（天然带增量），没正文时前端再退回 event
+    lead: extractLead(String(r.content_head || ""), String(r.source_title || "")),
   };
   if (withContent) item.content = r.content || "";
   return item;
