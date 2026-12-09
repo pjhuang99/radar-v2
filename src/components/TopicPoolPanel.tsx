@@ -31,12 +31,17 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
   const [moreError, setMoreError] = useState('');
   const [hasMore, setHasMore] = useState(false);
   const reqRef = useRef(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const busyRef = useRef(false);
+  const loadMoreRef = useRef<() => void>(() => {});
 
   const load = useCallback(async () => {
     const req = ++reqRef.current;
     setLoading(true);
     setError('');
     setMoreError('');
+    scrollRef.current?.scrollTo({ top: 0 });
     try {
       const page = await fetchTopics();
       if (req !== reqRef.current) return;
@@ -55,9 +60,10 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
   useEffect(() => { load(); }, [load]);
 
   const loadMore = async () => {
-    if (loadingMore || !hasMore) return;
+    if (busyRef.current || loadingMore || loading || !hasMore) return;
     const cursor = items[items.length - 1]?.createdAt;
     if (!cursor) return;
+    busyRef.current = true;
     setLoadingMore(true);
     setMoreError('');
     try {
@@ -71,9 +77,24 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
     } catch (e: any) {
       setMoreError(e?.message || '加载更多失败');
     } finally {
+      busyRef.current = false;
       setLoadingMore(false);
     }
   };
+
+  // 滚到底自动加载：观察列表末尾的哨兵，进入视野（含 320px 提前量）就拉下一页。
+  // 依赖 items.length 是为了「内容还没撑满一屏」时也能继续补，直到填满或没有更多。
+  loadMoreRef.current = () => { void loadMore(); };
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || loading || !hasMore) return;
+    const io = new IntersectionObserver(
+      (entries) => { if (entries.some((e) => e.isIntersecting)) loadMoreRef.current(); },
+      { rootMargin: '320px 0px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [loading, hasMore, loadingMore, items.length]);
 
   const hb = heartbeatView(heartbeat);
   const showEmpty = !loading && !error && items.length === 0;
@@ -93,7 +114,7 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
         </div>
       </div>
 
-      <div className="pool-scroll">
+      <div className="pool-scroll" ref={scrollRef}>
         {loading && (
           <div className="pool-skeleton" aria-hidden="true">
             <div className="pool-skeleton-row" />
@@ -154,21 +175,26 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
                 </button>
               </div>
 
-              <h3 className="pool-item-title">{card.title}</h3>
+              <h3 className="pool-item-title" title={card.title}>
+                {card.sourceTitle || card.title}
+              </h3>
 
               {card.event && <p className="pool-fact">{card.event}</p>}
             </li>
           ))}
         </ol>
 
-        {items.length > 0 && (hasMore ? (
-          <button className="pool-more" onClick={loadMore} disabled={loadingMore}>
-            {loadingMore ? '加载中…' : '加载更多'}
-            <span>已显示 {items.length} / 共 {total} 张</span>
-          </button>
-        ) : (
-          <div className="pool-end">已全部加载 · 共 {items.length} 张</div>
-        ))}
+        <div ref={sentinelRef} className="pool-sentinel" aria-hidden="true" />
+
+        {items.length > 0 && (
+          <div className="pool-foot">
+            {loadingMore
+              ? '加载中…'
+              : hasMore
+                ? `已显示 ${items.length} / 共 ${total} 张`
+                : `已全部加载 · 共 ${items.length} 张`}
+          </div>
+        )}
 
         {moreError && (
           <div className="pool-more-error">

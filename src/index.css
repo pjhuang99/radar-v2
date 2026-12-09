@@ -444,16 +444,10 @@ body {
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
 }
 
-.pool-more {
-  width:100%; padding:12px 4px; border:none; border-bottom:1px solid rgba(26,18,8,0.10);
-  display:flex; align-items:center; justify-content:center; gap:8px; cursor:pointer;
-  font-family: var(--font-mono); font-size:0.56rem; letter-spacing:0.06em; color:var(--muted);
-  background: transparent;
-}
-.pool-more:hover { color: var(--ink); background: rgba(0,0,0,0.02); }
-.pool-more span { color: var(--border); }
-.pool-end {
-  padding:12px 4px; text-align:center;
+/* 滚到底自动加载：哨兵 + 底部状态行（没有按钮） */
+.pool-sentinel { height: 1px; }
+.pool-foot {
+  padding:10px 4px; text-align:center;
   font-family: var(--font-mono); font-size:0.55rem; letter-spacing:0.06em; color:var(--muted);
   border-bottom:1px solid rgba(26,18,8,0.10);
 }
