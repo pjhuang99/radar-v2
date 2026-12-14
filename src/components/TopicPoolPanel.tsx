@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { RefreshCw } from 'lucide-react';
 import {
+  angleGist,
   fetchTopics,
   formatTopicTime,
   heartbeatView,
@@ -180,8 +181,8 @@ export default function TopicPoolPanel({ onOpen, onWrite }: TopicPoolPanelProps)
               </h3>
 
               {(() => {
-                // 标题下优先显示原文导语（带增量）；没有正文时才退回 LLM 的事件概述
-                const brief = (card.lead || '').trim() || card.event;
+                // 标题下优先显示「角度」的落点（最后一句）；角度缺失时才退回原文导语 / 事件概述
+                const brief = angleGist(card.angle) || (card.lead || '').trim() || card.event;
                 return brief ? <p className="pool-fact">{brief}</p> : null;
               })()}
             </li>

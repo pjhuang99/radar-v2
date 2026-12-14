@@ -142,6 +142,26 @@ export function countChars(text: string): number {
   return text.replace(/\s/g, '').length;
 }
 
+/**
+ * 卡片标题下那一行：用 LLM 的「角度」。
+ * 角度通常是一整段，最后一句才是落点（「需要追问的是……」），长了就只留这句。
+ */
+export function angleGist(angle: string, maxLen = 90): string {
+  const text = (angle || '').trim();
+  if (!text) return '';
+  if (text.length <= 80) return text;
+
+  const sentences = text.match(/[^。！？；]+[。！？；]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
+  let last = sentences[sentences.length - 1] || text;
+
+  if (last.length > maxLen) {
+    const cut = last.slice(0, maxLen);
+    const comma = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('、'));
+    last = (comma > 40 ? cut.slice(0, comma) : cut) + '…';
+  }
+  return last;
+}
+
 const pad = (n: number) => String(n).padStart(2, '0');
 const hm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
