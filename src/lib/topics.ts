@@ -144,7 +144,8 @@ export function countChars(text: string): number {
 
 /**
  * 卡片标题下那一行：用 LLM 的「角度」。
- * 角度通常是一整段，最后一句才是落点（「需要追问的是……」），长了就只留这句。
+ * 角度通常是一整段，最后一句才是落点；但有时「更值得追问的是……」在中间，
+ * 所以优先取含「追问」的句子，其次是带问法的句子（为何/谁/如何…），最后才退回最后一句。
  */
 export function angleGist(angle: string, maxLen = 90): string {
   const text = (angle || '').trim();
@@ -152,14 +153,22 @@ export function angleGist(angle: string, maxLen = 90): string {
   if (text.length <= 80) return text;
 
   const sentences = text.match(/[^。！？；]+[。！？；]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [];
-  let last = sentences[sentences.length - 1] || text;
+  if (!sentences.length) return text;
 
-  if (last.length > maxLen) {
-    const cut = last.slice(0, maxLen);
-    const comma = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('、'));
-    last = (comma > 40 ? cut.slice(0, comma) : cut) + '…';
+  const reversed = [...sentences].reverse();
+  const isAsk = /追问|问题在于|真问题|核心问题|问题是|为何|谁|如何|该不该|能不能/;
+  const picked =
+    reversed.find((s) => s.includes('追问')) ??
+    reversed.find((s) => isAsk.test(s)) ??
+    sentences[sentences.length - 1];
+
+  let out = picked;
+  if (out.length > maxLen) {
+    const cut = out.slice(0, maxLen);
+    const comma = Math.max(cut.lastIndexOf('，'), cut.lastIndexOf('、'), cut.lastIndexOf('：'));
+    out = (comma > 40 ? cut.slice(0, comma) : cut) + '…';
   }
-  return last;
+  return out;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
